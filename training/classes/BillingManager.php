@@ -100,6 +100,7 @@ class BillingManager {
         );
     }
 
+
     /**
      * Count line items (PHP 8.0 TypeError when $items is null).
      */
