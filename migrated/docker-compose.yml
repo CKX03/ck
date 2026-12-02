@@ -1,0 +1,122 @@
+services:
+  # Legacy app (PHP 5.6) -> legacy cloud database (DB_NAME)
+  php56-legacy:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.php56
+    container_name: medcare_php56
+    ports:
+      - "8056:80"
+    env_file:
+      - .env
+    environment:
+      DB_NAME: ${DB_NAME}
+    volumes:
+      - .:/var/www/html
+    # Resilience: restart on crash, report health, rotate logs, cap memory.
+    restart: unless-stopped
+    init: true
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@fsockopen('127.0.0.1', 80, $$e, $$m, 3) ? 0 : 1);"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Migrated app (PHP 8.3) -> migrated cloud database (DB_NAME_MIGRATED)
+  php83-target:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.php83
+    container_name: medcare_php83
+    ports:
+      - "8083:80"
+    env_file:
+      - .env
+    environment:
+      DB_NAME: ${DB_NAME_MIGRATED}
+      REDIS_HOST: redis
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_USER: ${RABBITMQ_USER:-medcare}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-medcare_dev_only}
+      # Circuit breaker (config/CircuitBreaker.php) - override in .env to tune.
+      CIRCUIT_BREAKER_ENABLED: ${CIRCUIT_BREAKER_ENABLED:-true}
+      CIRCUIT_BREAKER_DIR: /var/lib/medcare/circuit
+      CIRCUIT_FAILURE_THRESHOLD: ${CIRCUIT_FAILURE_THRESHOLD:-5}
+      CIRCUIT_OPEN_SECONDS: ${CIRCUIT_OPEN_SECONDS:-30}
+      CIRCUIT_FAILURE_WINDOW: ${CIRCUIT_FAILURE_WINDOW:-60}
+    volumes:
+      - .:/var/www/html
+    # Breaker state is shared by all Apache workers (www-data = uid/gid 33) and is
+    # intentionally cleared when the container restarts.
+    tmpfs:
+      - /var/lib/medcare/circuit:uid=33,gid=33,mode=0770
+    # Redis/RabbitMQ are optional: "required: false" lets the app start (degraded, circuit
+    # breakers fail open) even if either dependency is unhealthy or missing.
+    depends_on:
+      redis:
+        condition: service_healthy
+        required: false
+      rabbitmq:
+        condition: service_healthy
+        required: false
+    restart: unless-stopped
+    init: true
+    mem_limit: 512m
+    # HEALTHCHECK is defined in docker/Dockerfile.php83.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Cache (config/redis.php). Not published to the host: only reachable inside the compose network.
+  # Set REDIS_PASSWORD in .env to require auth.
+  redis:
+    image: redis:7-alpine
+    container_name: medcare_redis
+    command: ["sh", "-c", "exec redis-server --save '' --appendonly no ${REDIS_PASSWORD:+--requirepass \"$$REDIS_PASSWORD\"}"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ${REDIS_PASSWORD:+-a \"$$REDIS_PASSWORD\"} ping | grep PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Queue (config/rabbitmq.php). AMQP port stays internal; management UI bound to localhost only.
+  # Override RABBITMQ_USER / RABBITMQ_PASSWORD in .env (the default password is for local development only).
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: medcare_rabbitmq
+    ports:
+      - "127.0.0.1:15672:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-medcare}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-medcare_dev_only}
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    mem_limit: 512m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

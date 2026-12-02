@@ -1,0 +1,37 @@
+FROM php:8.3-apache
+
+# Target PHP 8.3 extensions (no ext-mysql, no ext-mcrypt).
+# sockets: required by php-amqplib (RabbitMQ). Redis uses Predis (pure PHP) so no ext-redis needed.
+# mbstring/openssl/session/json are already built into the official image.
+RUN docker-php-ext-install pdo pdo_mysql mysqli sockets
+
+# Composer, so the container can install predis/predis and php-amqplib (and run the test gate).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git unzip \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
+
+# Serve from /var/www/html/public
+RUN sed -i 's!/var/www/html!/var/www/html/public!g' /etc/apache2/sites-available/000-default.conf
+
+# DB settings (DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME) are NOT baked
+# into the image; docker-compose injects them from .env at runtime
+# (DB_NAME is set to DB_NAME_MIGRATED for this service).
+# Redis / RabbitMQ settings (REDIS_*, RABBITMQ_*) are injected the same way.
+
+# Dependencies are installed into the bind-mounted project (./vendor) with:
+#   docker compose exec php83-target composer install
+
+# Resilience (config/CircuitBreaker.php): shared breaker state for all Apache workers.
+# docker-compose mounts a tmpfs here; the directory is also created so the image works standalone.
+ENV CIRCUIT_BREAKER_DIR=/var/lib/medcare/circuit
+RUN mkdir -p "$CIRCUIT_BREAKER_DIR" \
+    && chown -R www-data:www-data /var/lib/medcare \
+    && chmod 0770 "$CIRCUIT_BREAKER_DIR"
+
+# Container health: Apache must accept connections (the app stays "healthy" in degraded mode,
+# i.e. when Redis/RabbitMQ are down, because the circuit breakers make it fail open).
+HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
+    CMD php -r 'exit(@fsockopen("127.0.0.1", 80, $e, $m, 3) ? 0 : 1);'
+
+WORKDIR /var/www/html
